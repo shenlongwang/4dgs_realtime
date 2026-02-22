@@ -1,0 +1,15 @@
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.venv/
+venv/
+.env
+
+# Large/generated data
+outputs/
+dataset/
+tmp/
+*.mp4
+*.npy
+*.npz
