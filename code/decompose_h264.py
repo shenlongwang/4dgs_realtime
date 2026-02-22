@@ -8,6 +8,7 @@ import json
 import math
 import shutil
 import subprocess
+import time
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -16,6 +17,11 @@ from typing import Dict, Optional, Tuple
 import av
 import cv2
 import numpy as np
+
+try:
+    import torch
+except Exception:  # pragma: no cover
+    torch = None
 
 try:
     from skimage.metrics import structural_similarity as skimage_ssim
@@ -34,6 +40,19 @@ X264_SETTINGS: Dict[str, str] = {
     "bf": "0",
     "refs": "1",
     "x264-params": "no-scenecut=1:open-gop=0:rc-lookahead=0:sync-lookahead=0",
+}
+
+NVENC_SETTINGS: Dict[str, str] = {
+    "c:v": "h264_nvenc",
+    "preset": "fast",
+    "rc": "constqp",
+    "qp": "23",
+    "pix_fmt": "yuv420p",
+    "g": "30",
+    "keyint_min": "30",
+    "sc_threshold": "0",
+    "bf": "0",
+    "refs": "1",
 }
 
 
@@ -75,6 +94,48 @@ class RGBFeatureCodec:
         return np.clip(recon, 0, 255).astype(np.uint8)
 
 
+class TorchWarpEngine:
+    """GPU motion warper using block MV field expanded to dense pixel mapping."""
+
+    def __init__(self, height: int, width: int, block_size: int, device: str = "cuda") -> None:
+        if torch is None:
+            raise RuntimeError("PyTorch is not installed.")
+        if device.startswith("cuda") and not torch.cuda.is_available():
+            raise RuntimeError("CUDA is not available for torch backend.")
+        self.h = height
+        self.w = width
+        self.block_size = block_size
+        self.device = torch.device(device)
+        yy, xx = torch.meshgrid(
+            torch.arange(self.h, device=self.device, dtype=torch.float32),
+            torch.arange(self.w, device=self.device, dtype=torch.float32),
+            indexing="ij",
+        )
+        self.xx = xx
+        self.yy = yy
+
+    def predict(self, prev_ref: np.ndarray, motion_grid: np.ndarray) -> np.ndarray:
+        with torch.no_grad():
+            prev_t = torch.from_numpy(prev_ref).to(self.device, non_blocking=True)
+            mgrid_t = torch.from_numpy(motion_grid).to(self.device, non_blocking=True)
+
+            flow_x = (
+                mgrid_t[:, :, 0]
+                .repeat_interleave(self.block_size, dim=0)
+                .repeat_interleave(self.block_size, dim=1)[: self.h, : self.w]
+            )
+            flow_y = (
+                mgrid_t[:, :, 1]
+                .repeat_interleave(self.block_size, dim=0)
+                .repeat_interleave(self.block_size, dim=1)[: self.h, : self.w]
+            )
+
+            src_x = torch.round(self.xx + flow_x).clamp(0, self.w - 1).long()
+            src_y = torch.round(self.yy + flow_y).clamp(0, self.h - 1).long()
+            pred_t = prev_t[src_y, src_x]
+            return pred_t.cpu().numpy()
+
+
 def run_cmd(cmd):
     proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     if proc.returncode != 0:
@@ -83,12 +144,25 @@ def run_cmd(cmd):
         )
 
 
-def encode_h264(input_path: Path, encoded_path: Path) -> None:
+def get_encoder_settings(encoder: str) -> Dict[str, str]:
+    if encoder == "libx264":
+        return X264_SETTINGS
+    if encoder == "h264_nvenc":
+        return NVENC_SETTINGS
+    raise ValueError(f"Unsupported encoder: {encoder}")
+
+
+def encode_h264(input_path: Path, encoded_path: Path, encoder: str, max_frames: Optional[int] = None) -> float:
+    settings = get_encoder_settings(encoder)
     cmd = ["ffmpeg", "-y", "-i", str(input_path)]
-    for k, v in X264_SETTINGS.items():
+    if max_frames is not None:
+        cmd.extend(["-frames:v", str(max_frames)])
+    for k, v in settings.items():
         cmd.extend([f"-{k}", v])
     cmd.extend([str(encoded_path), "-loglevel", "error"])
+    t0 = time.perf_counter()
     run_cmd(cmd)
+    return time.perf_counter() - t0
 
 
 def get_video_info(video_path: Path) -> Tuple[int, int, float, int]:
@@ -178,6 +252,49 @@ def build_prediction_and_motion(
     return pred, motion_grid, motion_valid
 
 
+def build_motion_grid_from_mvs(
+    height: int,
+    width: int,
+    mvs,
+    block_size: int,
+) -> Tuple[np.ndarray, np.ndarray]:
+    hb = math.ceil(height / block_size)
+    wb = math.ceil(width / block_size)
+    motion_grid = np.zeros((hb, wb, 2), dtype=np.float32)
+    motion_valid = np.zeros((hb, wb), dtype=np.uint8)
+    if mvs is None:
+        return motion_grid, motion_valid
+
+    for mv in mvs:
+        if mv.motion_scale == 0:
+            continue
+        dx = mv.motion_x / mv.motion_scale
+        dy = mv.motion_y / mv.motion_scale
+
+        dst_x0 = int(mv.dst_x)
+        dst_y0 = int(mv.dst_y)
+        bw = int(mv.w)
+        bh = int(mv.h)
+        if bw <= 0 or bh <= 0:
+            continue
+        dst_x1 = min(width, dst_x0 + bw)
+        dst_y1 = min(height, dst_y0 + bh)
+        if dst_x0 >= width or dst_y0 >= height or dst_x1 <= 0 or dst_y1 <= 0:
+            continue
+        dst_x0 = max(0, dst_x0)
+        dst_y0 = max(0, dst_y0)
+
+        gx0 = max(0, dst_x0 // block_size)
+        gx1 = min(wb, math.ceil(dst_x1 / block_size))
+        gy0 = max(0, dst_y0 // block_size)
+        gy1 = min(hb, math.ceil(dst_y1 / block_size))
+        if gx1 > gx0 and gy1 > gy0:
+            motion_grid[gy0:gy1, gx0:gx1, 0] = dx
+            motion_grid[gy0:gy1, gx0:gx1, 1] = dy
+            motion_valid[gy0:gy1, gx0:gx1] = 1
+    return motion_grid, motion_valid
+
+
 def overlay_motion(frame_rgb, motion_grid, motion_valid, block_size, is_key, stride_blocks):
     vis = cv2.cvtColor(frame_rgb, cv2.COLOR_RGB2BGR)
     h, w = frame_rgb.shape[:2]
@@ -199,6 +316,92 @@ def overlay_motion(frame_rgb, motion_grid, motion_valid, block_size, is_key, str
             ey = int(np.clip(cy + dy, 0, h - 1))
             cv2.arrowedLine(vis, (cx, cy), (ex, ey), (0, 255, 255), 1, tipLength=0.2)
     cv2.putText(vis, "P-frame MVs", (20, 40), cv2.FONT_HERSHEY_SIMPLEX, 1.1, (0, 200, 255), 3, cv2.LINE_AA)
+    return vis
+
+
+def make_colorwheel():
+    # Middlebury-style optical flow color wheel.
+    ry = 15
+    yg = 6
+    gc = 4
+    cb = 11
+    bm = 13
+    mr = 6
+    ncols = ry + yg + gc + cb + bm + mr
+    colorwheel = np.zeros((ncols, 3), dtype=np.uint8)
+    col = 0
+
+    colorwheel[0:ry, 0] = 255
+    colorwheel[0:ry, 1] = np.floor(255 * np.arange(ry) / ry).astype(np.uint8)
+    col += ry
+
+    colorwheel[col : col + yg, 0] = 255 - np.floor(255 * np.arange(yg) / yg).astype(np.uint8)
+    colorwheel[col : col + yg, 1] = 255
+    col += yg
+
+    colorwheel[col : col + gc, 1] = 255
+    colorwheel[col : col + gc, 2] = np.floor(255 * np.arange(gc) / gc).astype(np.uint8)
+    col += gc
+
+    colorwheel[col : col + cb, 1] = 255 - np.floor(255 * np.arange(cb) / cb).astype(np.uint8)
+    colorwheel[col : col + cb, 2] = 255
+    col += cb
+
+    colorwheel[col : col + bm, 2] = 255
+    colorwheel[col : col + bm, 0] = np.floor(255 * np.arange(bm) / bm).astype(np.uint8)
+    col += bm
+
+    colorwheel[col : col + mr, 2] = 255 - np.floor(255 * np.arange(mr) / mr).astype(np.uint8)
+    colorwheel[col : col + mr, 0] = 255
+    return colorwheel
+
+
+def flow_to_color(flow_u: np.ndarray, flow_v: np.ndarray, valid_mask: np.ndarray) -> np.ndarray:
+    colorwheel = make_colorwheel()
+    ncols = colorwheel.shape[0]
+
+    rad = np.sqrt(flow_u * flow_u + flow_v * flow_v)
+    max_rad = np.max(rad[valid_mask > 0]) if np.any(valid_mask > 0) else 1.0
+    max_rad = max(max_rad, 1e-6)
+
+    u = flow_u / max_rad
+    v = flow_v / max_rad
+
+    a = np.arctan2(-v, -u) / np.pi
+    fk = (a + 1.0) / 2.0 * (ncols - 1)
+    k0 = np.floor(fk).astype(np.int32)
+    k1 = (k0 + 1) % ncols
+    f = fk - k0
+
+    img = np.zeros((*flow_u.shape, 3), dtype=np.uint8)
+    for c in range(3):
+        col0 = colorwheel[k0, c].astype(np.float32) / 255.0
+        col1 = colorwheel[k1, c].astype(np.float32) / 255.0
+        col = (1 - f) * col0 + f * col1
+
+        inside = rad <= 1
+        col_inside = 1 - rad * (1 - col)
+        col_outside = col * 0.75
+        col = np.where(inside, col_inside, col_outside)
+        img[:, :, c] = np.floor(255.0 * col).astype(np.uint8)
+
+    img[valid_mask == 0] = 0
+    # Convert RGB->BGR for cv2 writing.
+    return cv2.cvtColor(img, cv2.COLOR_RGB2BGR)
+
+
+def motion_colorwheel_vis(motion_grid: np.ndarray, motion_valid: np.ndarray, block_size: int, is_key: bool) -> np.ndarray:
+    hb, wb, _ = motion_grid.shape
+    h = hb * block_size
+    w = wb * block_size
+
+    flow_u = np.repeat(np.repeat(motion_grid[:, :, 0], block_size, axis=0), block_size, axis=1)[:h, :w]
+    flow_v = np.repeat(np.repeat(motion_grid[:, :, 1], block_size, axis=0), block_size, axis=1)[:h, :w]
+    valid = np.repeat(np.repeat(motion_valid, block_size, axis=0), block_size, axis=1)[:h, :w]
+
+    vis = flow_to_color(flow_u, flow_v, valid)
+    label = "I-frame (no flow)" if is_key else "Flow colorwheel (MV field)"
+    cv2.putText(vis, label, (20, 40), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (255, 255, 255), 2, cv2.LINE_AA)
     return vis
 
 
@@ -228,30 +431,71 @@ def main():
     parser = argparse.ArgumentParser(description="Decompose H.264 into keyframe/motion/residual tensors")
     parser.add_argument("--input", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--encoder", type=str, default="libx264", choices=["libx264", "h264_nvenc"])
     parser.add_argument("--encoded-name", type=str, default="encoded_h264.mp4")
     parser.add_argument("--max-frames", type=int, default=None)
     parser.add_argument("--block-size", type=int, default=16)
     parser.add_argument("--arrow-stride-blocks", type=int, default=4)
     parser.add_argument("--compute-ssim", action="store_true")
+    parser.add_argument("--keep-tensor-tmp", action="store_true")
+    parser.add_argument("--encode-only", action="store_true")
+    parser.add_argument("--warp-backend", type=str, default="cpu", choices=["cpu", "torch"])
+    parser.add_argument("--torch-device", type=str, default="cuda")
     args = parser.parse_args()
 
     out_dir = args.output_dir
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    encoded_path = out_dir / args.encoded_name
-    encode_h264(args.input, encoded_path)
-
     h, w, fps, n_src = get_video_info(args.input)
     n_total = n_src if args.max_frames is None else min(n_src, args.max_frames)
 
+    encoded_path = out_dir / args.encoded_name
+    encode_seconds = encode_h264(args.input, encoded_path, args.encoder, max_frames=args.max_frames)
+    encode_fps = (n_total / encode_seconds) if encode_seconds > 0 else None
+
+    if args.encode_only:
+        metrics = {
+            "num_frames": n_total,
+            "input_video": str(args.input),
+            "encoded_video": str(encoded_path),
+            "encoder": args.encoder,
+            "encoder_settings": get_encoder_settings(args.encoder),
+            "encode_seconds": encode_seconds,
+            "encode_fps": encode_fps,
+            "mode": "encode_only",
+        }
+        with open(out_dir / "metrics.json", "w", encoding="utf-8") as f:
+            json.dump(metrics, f, indent=2)
+        print(
+            json.dumps(
+                {
+                    "mode": "encode_only",
+                    "frames": n_total,
+                    "encode_seconds": encode_seconds,
+                    "encode_fps": encode_fps,
+                },
+                indent=2,
+            )
+        )
+        return
+
     hb = math.ceil(h / args.block_size)
     wb = math.ceil(w / args.block_size)
+    torch_warper: Optional[TorchWarpEngine] = None
+    if args.warp_backend == "torch":
+        torch_warper = TorchWarpEngine(height=h, width=w, block_size=args.block_size, device=args.torch_device)
 
     fourcc = cv2.VideoWriter_fourcc(*"mp4v")
     motion_writer = cv2.VideoWriter(str(out_dir / "viz_motion.mp4"), fourcc, fps, (w, h))
+    motion_color_writer = cv2.VideoWriter(str(out_dir / "viz_motion_colorwheel.mp4"), fourcc, fps, (w, h))
     residual_writer = cv2.VideoWriter(str(out_dir / "viz_residual.mp4"), fourcc, fps, (w, h))
     recon_writer = cv2.VideoWriter(str(out_dir / "recon.mp4"), fourcc, fps, (w, h))
-    if not (motion_writer.isOpened() and residual_writer.isOpened() and recon_writer.isOpened()):
+    if not (
+        motion_writer.isOpened()
+        and motion_color_writer.isOpened()
+        and residual_writer.isOpened()
+        and recon_writer.isOpened()
+    ):
         raise RuntimeError("Could not initialize one or more video writers")
 
     tensor_dir = out_dir / "tensor_tmp"
@@ -283,10 +527,13 @@ def main():
     keyframes = []
     psnr_rows = []
     psnr_vals = []
+    pred_psnr_vals = []
     ssim_vals = []
 
     prev_ref = None
     max_abs = 0
+    warp_seconds = 0.0
+    warp_frames = 0
     i = 0
 
     for frame in container.decode(stream):
@@ -297,7 +544,15 @@ def main():
         is_key = bool(frame.key_frame)
         mvs = frame.side_data.get("MOTION_VECTORS")
 
-        pred, mgrid, mvalid = build_prediction_and_motion(decoded, prev_ref, is_key, mvs, args.block_size)
+        t_warp0 = time.perf_counter()
+        if args.warp_backend == "torch" and prev_ref is not None and not is_key:
+            mgrid, mvalid = build_motion_grid_from_mvs(h, w, mvs, args.block_size)
+            pred = torch_warper.predict(prev_ref, mgrid)
+        else:
+            pred, mgrid, mvalid = build_prediction_and_motion(decoded, prev_ref, is_key, mvs, args.block_size)
+        if prev_ref is not None and not is_key:
+            warp_seconds += time.perf_counter() - t_warp0
+            warp_frames += 1
         pkt = codec.encode_features(i, is_key, decoded, pred, mgrid, mvalid)
         recon = codec.decode_features(pkt, pred)
 
@@ -314,18 +569,27 @@ def main():
         psnr_rows.append(row)
         psnr_vals.append(p)
 
+        if not is_key:
+            pred_p = psnr(decoded, pred)
+            row["pred_to_decoded_psnr"] = pred_p
+            pred_psnr_vals.append(pred_p)
+
         if args.compute_ssim and skimage_ssim is not None:
             s = float(skimage_ssim(orig_rgb, recon, channel_axis=2, data_range=255))
             row["ssim"] = s
             ssim_vals.append(s)
 
         motion_vis = overlay_motion(decoded, mgrid, mvalid, args.block_size, is_key, args.arrow_stride_blocks)
+        motion_color_vis = motion_colorwheel_vis(mgrid, mvalid, args.block_size, is_key)
+        motion_color_vis = motion_color_vis[:h, :w]
         residual_vis = residual_to_vis(pkt.residual_rgb)
 
         cv2.putText(motion_vis, f"frame={i}", (20, 80), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 255, 255), 2, cv2.LINE_AA)
+        cv2.putText(motion_color_vis, f"frame={i}", (20, 80), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 255, 255), 2, cv2.LINE_AA)
         cv2.putText(residual_vis, f"frame={i}", (20, 40), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 255, 255), 2, cv2.LINE_AA)
 
         motion_writer.write(motion_vis)
+        motion_color_writer.write(motion_color_vis)
         residual_writer.write(residual_vis)
         recon_writer.write(cv2.cvtColor(recon, cv2.COLOR_RGB2BGR))
 
@@ -344,6 +608,7 @@ def main():
     cap.release()
     container.close()
     motion_writer.release()
+    motion_color_writer.release()
     residual_writer.release()
     recon_writer.release()
 
@@ -392,15 +657,27 @@ def main():
         "psnr_avg": float(np.mean(psnr_vals)) if psnr_vals else None,
         "psnr_min": float(np.min(psnr_vals)) if psnr_vals else None,
         "psnr_max": float(np.max(psnr_vals)) if psnr_vals else None,
+        "pred_to_decoded_psnr_avg_pframes": float(np.mean(pred_psnr_vals)) if pred_psnr_vals else None,
+        "pred_to_decoded_psnr_min_pframes": float(np.min(pred_psnr_vals)) if pred_psnr_vals else None,
+        "pred_to_decoded_psnr_max_pframes": float(np.max(pred_psnr_vals)) if pred_psnr_vals else None,
         "decoder_recon_max_abs_diff": int(max_abs),
         "input_video": str(args.input),
         "encoded_video": str(encoded_path),
-        "x264_settings": X264_SETTINGS,
+        "encoder": args.encoder,
+        "encoder_settings": get_encoder_settings(args.encoder),
+        "encode_seconds": encode_seconds,
+        "encode_fps": encode_fps,
+        "warp_backend": args.warp_backend,
+        "warp_seconds_total_pframes": warp_seconds,
+        "warp_fps_pframes": (warp_frames / warp_seconds) if warp_seconds > 0 else None,
         "ssim_enabled": bool(args.compute_ssim and skimage_ssim is not None),
         "ssim_avg": float(np.mean(ssim_vals)) if ssim_vals else None,
     }
     with open(out_dir / "metrics.json", "w", encoding="utf-8") as f:
         json.dump(metrics, f, indent=2)
+
+    if not args.keep_tensor_tmp and tensor_dir.exists():
+        shutil.rmtree(tensor_dir)
 
     print(
         json.dumps(
