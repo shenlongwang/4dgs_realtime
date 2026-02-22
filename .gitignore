@@ -10,6 +10,10 @@ venv/
 outputs/
 dataset/
 tmp/
+processed/
+artifacts/
+renders/
+manifests/
 *.mp4
 *.npy
 *.npz
