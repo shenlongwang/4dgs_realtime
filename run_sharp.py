@@ -1,13 +1,19 @@
 #!/usr/bin/env python3
 import argparse
 import logging
+import os
+import shutil
+import subprocess
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 import cv2
 import numpy as np
+from plyfile import PlyData
 
 from pipeline_utils import StageTimer, ensure_dir, load_json, mark_stage_done, save_json, setup_logging
+
+C0 = 0.28209479177387814  # SH constant used by common 3DGS exporters.
 
 
 def _camera_centers(cameras: List[Dict]) -> np.ndarray:
@@ -77,13 +83,215 @@ def _backproject_constant_depth(
     cam_pts = np.stack([x_cam, y_cam, np.full_like(x_cam, z_units), np.ones_like(x_cam)], axis=1)
 
     c2w = np.array(cam["c2w"], dtype=np.float64)
-    c2w_scaled = c2w.copy()
-    c2w_scaled[:3, 3] *= 1.0
-    world_units = (c2w_scaled @ cam_pts.T).T[:, :3]
+    world_units = (c2w @ cam_pts.T).T[:, :3]
     world_m = world_units * scale_m_per_unit
 
     sigma_m = np.full((world_m.shape[0],), depth_m / max(fx, 1.0) * 1.5, dtype=np.float32)
     return world_m.astype(np.float32), colors, sigma_m
+
+
+def _run_baseline(
+    frame_paths: List[Path],
+    gauss_dir: Path,
+    src_cam: Dict,
+    depth_m: float,
+    scale_m_per_unit: float,
+    pixel_stride: int,
+    keyframe_interval: int,
+    delta_rgb_threshold: float,
+    overwrite: bool,
+) -> List[Dict]:
+    if overwrite:
+        for p in gauss_dir.glob("*.npz"):
+            p.unlink()
+
+    packets = []
+    prev_colors = None
+
+    for i, fp in enumerate(frame_paths):
+        out_packet = gauss_dir / f"frame_{i:06d}.npz"
+        if out_packet.exists() and not overwrite:
+            packets.append({"frame": i, "path": str(out_packet), "status": "skipped_existing"})
+            continue
+
+        rgb = _load_frame(fp)
+        h, w = rgb.shape[:2]
+        pix = _sample_pixels(h, w, pixel_stride)
+        xyz_m, colors, sigma_m = _backproject_constant_depth(
+            pix,
+            rgb,
+            src_cam,
+            depth_m=depth_m,
+            scale_m_per_unit=scale_m_per_unit,
+        )
+
+        is_keyframe = (i % max(1, keyframe_interval) == 0) or prev_colors is None
+        packet_type = "keyframe"
+
+        if not is_keyframe and prev_colors is not None:
+            diff = np.mean(np.abs(colors.astype(np.float32) - prev_colors.astype(np.float32)), axis=1)
+            update_mask = diff >= float(delta_rgb_threshold)
+            update_idx = np.nonzero(update_mask)[0].astype(np.int32)
+            packet_type = "update"
+
+            np.savez_compressed(
+                out_packet,
+                packet_type=packet_type,
+                frame_idx=np.int32(i),
+                source_camera_id=np.bytes_(src_cam["camera_id"]),
+                depth_m=np.float32(depth_m),
+                scale_m_per_unit=np.float32(scale_m_per_unit),
+                keyframe_interval=np.int32(keyframe_interval),
+                update_idx=update_idx,
+                update_rgb=colors[update_idx],
+            )
+            prev_colors = colors.copy()
+            packets.append(
+                {
+                    "frame": i,
+                    "path": str(out_packet),
+                    "type": packet_type,
+                    "num_updates": int(update_idx.shape[0]),
+                }
+            )
+            continue
+
+        np.savez_compressed(
+            out_packet,
+            packet_type=packet_type,
+            frame_idx=np.int32(i),
+            source_camera_id=np.bytes_(src_cam["camera_id"]),
+            depth_m=np.float32(depth_m),
+            scale_m_per_unit=np.float32(scale_m_per_unit),
+            keyframe_interval=np.int32(keyframe_interval),
+            xyz_m=xyz_m,
+            rgb=colors,
+            sigma_m=sigma_m,
+        )
+
+        prev_colors = colors
+        packets.append(
+            {
+                "frame": i,
+                "path": str(out_packet),
+                "type": packet_type,
+                "num_gaussians": int(xyz_m.shape[0]),
+            }
+        )
+
+    return packets
+
+
+def _fdc_to_rgb_uint8(fdc: np.ndarray) -> np.ndarray:
+    rgb = np.clip(fdc * C0 + 0.5, 0.0, 1.0)
+    return (rgb * 255.0 + 0.5).astype(np.uint8)
+
+
+def _read_ply_matrix_or_default(
+    ply: PlyData, element: str, field: str, shape: Tuple[int, int], default: np.ndarray
+) -> np.ndarray:
+    if element not in [e.name for e in ply.elements]:
+        return default.astype(np.float32)
+    arr = np.asarray(ply[element][field], dtype=np.float32)
+    if arr.size != shape[0] * shape[1]:
+        return default.astype(np.float32)
+    return arr.reshape(shape).astype(np.float32)
+
+
+def _read_ply_image_size_or_default(
+    ply: PlyData, default_w: int, default_h: int
+) -> Tuple[int, int]:
+    if "image_size" not in [e.name for e in ply.elements]:
+        return default_w, default_h
+    arr = np.asarray(ply["image_size"]["image_size"]).astype(np.int64)
+    if arr.size < 2:
+        return default_w, default_h
+    return int(arr[0]), int(arr[1])
+
+
+def _convert_sharp_ply_to_packet(
+    ply_path: Path,
+    out_packet: Path,
+    frame_idx: int,
+    source_camera_id: str,
+    max_gaussians: int,
+    seed: int,
+) -> Dict:
+    ply = PlyData.read(str(ply_path))
+    v = ply["vertex"].data
+
+    xyz = np.stack([v["x"], v["y"], v["z"]], axis=1).astype(np.float32)
+    fdc = np.stack([v["f_dc_0"], v["f_dc_1"], v["f_dc_2"]], axis=1).astype(np.float32)
+    rgb = _fdc_to_rgb_uint8(fdc)
+
+    if "scale_0" in v.dtype.names:
+        s0 = np.exp(v["scale_0"].astype(np.float32))
+        s1 = np.exp(v["scale_1"].astype(np.float32))
+        s2 = np.exp(v["scale_2"].astype(np.float32))
+        sigma_m = ((s0 + s1 + s2) / 3.0).astype(np.float32)
+    else:
+        sigma_m = np.full((xyz.shape[0],), 0.01, dtype=np.float32)
+
+    n = xyz.shape[0]
+    if max_gaussians > 0 and n > max_gaussians:
+        rng = np.random.default_rng(seed + frame_idx)
+        idx = np.sort(rng.choice(n, size=max_gaussians, replace=False))
+        xyz = xyz[idx]
+        rgb = rgb[idx]
+        sigma_m = sigma_m[idx]
+
+    intrinsic = _read_ply_matrix_or_default(
+        ply=ply,
+        element="intrinsic",
+        field="intrinsic",
+        shape=(3, 3),
+        default=np.array([[512.0, 0.0, 320.0], [0.0, 512.0, 240.0], [0.0, 0.0, 1.0]], dtype=np.float32),
+    )
+    extrinsic = _read_ply_matrix_or_default(
+        ply=ply,
+        element="extrinsic",
+        field="extrinsic",
+        shape=(4, 4),
+        default=np.eye(4, dtype=np.float32),
+    )
+    c2w = np.linalg.inv(extrinsic).astype(np.float32)
+    image_w, image_h = _read_ply_image_size_or_default(ply, default_w=640, default_h=480)
+
+    np.savez_compressed(
+        out_packet,
+        packet_type="keyframe",
+        frame_idx=np.int32(frame_idx),
+        source_camera_id=np.bytes_(source_camera_id),
+        xyz_m=xyz,
+        rgb=rgb,
+        sigma_m=sigma_m,
+        intrinsic_3x3=intrinsic,
+        c2w_4x4=c2w,
+        image_size_wh=np.array([image_w, image_h], dtype=np.int32),
+    )
+
+    return {
+        "frame": frame_idx,
+        "path": str(out_packet),
+        "type": "keyframe",
+        "num_gaussians": int(xyz.shape[0]),
+        "from_ply": str(ply_path),
+    }
+
+
+def _run_sharp_predict(
+    sharp_exec: str,
+    input_dir: Path,
+    output_dir: Path,
+    device: str,
+    checkpoint_path: Optional[str],
+) -> None:
+    cmd = [sharp_exec, "predict", "-i", str(input_dir), "-o", str(output_dir), "--device", device]
+    if checkpoint_path:
+        cmd.extend(["-c", checkpoint_path])
+
+    logging.info("Running SHARP: %s", " ".join(cmd))
+    subprocess.run(cmd, check=True)
 
 
 def run(
@@ -99,6 +307,12 @@ def run(
     assumed_neighbor_baseline_m: float,
     max_frames: Optional[int],
     overwrite: bool,
+    backend: str,
+    sharp_exec: str,
+    sharp_device: str,
+    sharp_checkpoint: Optional[str],
+    sharp_max_gaussians: int,
+    seed: int,
 ) -> Dict:
     seq_dir = processed_root / sequence
     frames_dir = seq_dir / "frames" / source_camera_id
@@ -138,87 +352,68 @@ def run(
     gauss_dir = out_seq / "gaussians"
     ensure_dir(gauss_dir)
 
-    if overwrite:
-        for p in gauss_dir.glob("*.npz"):
-            p.unlink()
-
-    prev_colors = None
-    prev_xyz = None
-    prev_sigma = None
-
-    packets = []
-    for i, fp in enumerate(frame_paths):
-        out_packet = gauss_dir / f"frame_{i:06d}.npz"
-        if out_packet.exists() and not overwrite:
-            packets.append({"frame": i, "path": str(out_packet), "status": "skipped_existing"})
-            continue
-
-        rgb = _load_frame(fp)
-        h, w = rgb.shape[:2]
-        pix = _sample_pixels(h, w, pixel_stride)
-        xyz_m, colors, sigma_m = _backproject_constant_depth(
-            pix,
-            rgb,
-            src_cam,
+    if backend == "baseline":
+        packets = _run_baseline(
+            frame_paths=frame_paths,
+            gauss_dir=gauss_dir,
+            src_cam=src_cam,
             depth_m=depth_m,
             scale_m_per_unit=scale_m_per_unit,
+            pixel_stride=pixel_stride,
+            keyframe_interval=keyframe_interval,
+            delta_rgb_threshold=delta_rgb_threshold,
+            overwrite=overwrite,
         )
+    elif backend == "sharp":
+        sharp_in = out_seq / "sharp_input_images"
+        sharp_out = out_seq / "sharp_raw"
+        ensure_dir(sharp_in)
+        ensure_dir(sharp_out)
 
-        is_keyframe = (i % max(1, keyframe_interval) == 0) or prev_colors is None
-        packet_type = "keyframe"
+        if overwrite:
+            for p in sharp_in.glob("*.png"):
+                p.unlink()
+            for p in sharp_out.glob("*.ply"):
+                p.unlink()
+            for p in gauss_dir.glob("*.npz"):
+                p.unlink()
 
-        if not is_keyframe and prev_colors is not None:
-            diff = np.mean(np.abs(colors.astype(np.float32) - prev_colors.astype(np.float32)), axis=1)
-            update_mask = diff >= float(delta_rgb_threshold)
-            update_idx = np.nonzero(update_mask)[0].astype(np.int32)
-            packet_type = "update"
+        for i, src in enumerate(frame_paths):
+            dst = sharp_in / f"frame_{i:06d}.png"
+            if dst.exists() and not overwrite:
+                continue
+            shutil.copy2(src, dst)
 
-            np.savez_compressed(
-                out_packet,
-                packet_type=packet_type,
-                frame_idx=np.int32(i),
-                source_camera_id=np.bytes_(source_camera_id),
-                depth_m=np.float32(depth_m),
-                scale_m_per_unit=np.float32(scale_m_per_unit),
-                keyframe_interval=np.int32(keyframe_interval),
-                update_idx=update_idx,
-                update_rgb=colors[update_idx],
+        expected_ply = [sharp_out / f"frame_{i:06d}.ply" for i in range(len(frame_paths))]
+        if overwrite or not all(p.exists() for p in expected_ply):
+            _run_sharp_predict(
+                sharp_exec=sharp_exec,
+                input_dir=sharp_in,
+                output_dir=sharp_out,
+                device=sharp_device,
+                checkpoint_path=sharp_checkpoint,
             )
-            prev_colors = colors.copy()
-            packets.append(
-                {
-                    "frame": i,
-                    "path": str(out_packet),
-                    "type": packet_type,
-                    "num_updates": int(update_idx.shape[0]),
-                }
+
+        packets = []
+        for i in range(len(frame_paths)):
+            ply_path = sharp_out / f"frame_{i:06d}.ply"
+            if not ply_path.exists():
+                raise FileNotFoundError(f"Expected SHARP output missing: {ply_path}")
+            out_packet = gauss_dir / f"frame_{i:06d}.npz"
+            if out_packet.exists() and not overwrite:
+                packets.append({"frame": i, "path": str(out_packet), "status": "skipped_existing"})
+                continue
+            packet_meta = _convert_sharp_ply_to_packet(
+                ply_path=ply_path,
+                out_packet=out_packet,
+                frame_idx=i,
+                source_camera_id=source_camera_id,
+                max_gaussians=sharp_max_gaussians,
+                seed=seed,
             )
-            continue
-
-        np.savez_compressed(
-            out_packet,
-            packet_type=packet_type,
-            frame_idx=np.int32(i),
-            source_camera_id=np.bytes_(source_camera_id),
-            depth_m=np.float32(depth_m),
-            scale_m_per_unit=np.float32(scale_m_per_unit),
-            keyframe_interval=np.int32(keyframe_interval),
-            xyz_m=xyz_m,
-            rgb=colors,
-            sigma_m=sigma_m,
-        )
-
-        prev_xyz = xyz_m
-        prev_colors = colors
-        prev_sigma = sigma_m
-        packets.append(
-            {
-                "frame": i,
-                "path": str(out_packet),
-                "type": packet_type,
-                "num_gaussians": int(xyz_m.shape[0]),
-            }
-        )
+            packets.append(packet_meta)
+    else:
+        raise ValueError(f"Unknown backend={backend}")
 
     out_meta = {
         "sequence": sequence,
@@ -233,12 +428,20 @@ def run(
             "description": "Best-effort scale alignment from camera baseline. Ambiguous without metric calibration.",
             **scale_info,
         },
-        "backend": "baseline_single_image_stub",
+        "backend": backend,
+        "sharp": {
+            "exec": sharp_exec,
+            "device": sharp_device,
+            "checkpoint": sharp_checkpoint,
+            "max_gaussians": int(sharp_max_gaussians),
+            "seed": int(seed),
+            "notes": "SHARP predicts independent per-frame 3DGS from monocular images. Temporal reuse not provided in upstream CLI.",
+        },
         "temporal_reuse": {
-            "enabled": keyframe_interval > 1,
+            "enabled": backend == "baseline" and keyframe_interval > 1,
             "keyframe_interval": int(keyframe_interval),
             "delta_rgb_threshold": float(delta_rgb_threshold),
-            "note": "Replace this packetization with SHARP warm-start/update APIs when integrated.",
+            "note": "For SHARP backend, this is currently independent per-frame inference.",
         },
         "packets": packets,
     }
@@ -259,6 +462,14 @@ def main() -> None:
     parser.add_argument("--delta-rgb-threshold", type=float, default=3.0)
     parser.add_argument("--assumed-neighbor-baseline-m", type=float, default=0.08)
     parser.add_argument("--max-frames", type=int, default=None)
+
+    parser.add_argument("--backend", choices=["sharp", "baseline"], default="sharp")
+    parser.add_argument("--sharp-exec", default="/home/slwang/anaconda3/envs/diffusion_renderer/bin/sharp")
+    parser.add_argument("--sharp-device", choices=["cpu", "cuda", "mps", "default"], default="cuda")
+    parser.add_argument("--sharp-checkpoint", default=None)
+    parser.add_argument("--sharp-max-gaussians", type=int, default=200000)
+    parser.add_argument("--seed", type=int, default=42)
+
     parser.add_argument("--overwrite", action="store_true")
     parser.add_argument("--log-level", default="INFO")
     args = parser.parse_args()
@@ -284,6 +495,12 @@ def main() -> None:
             assumed_neighbor_baseline_m=args.assumed_neighbor_baseline_m,
             max_frames=args.max_frames,
             overwrite=args.overwrite,
+            backend=args.backend,
+            sharp_exec=args.sharp_exec,
+            sharp_device=args.sharp_device,
+            sharp_checkpoint=args.sharp_checkpoint,
+            sharp_max_gaussians=args.sharp_max_gaussians,
+            seed=args.seed,
         )
     meta["seconds"] = t.seconds
     mark_stage_done(marker, meta)

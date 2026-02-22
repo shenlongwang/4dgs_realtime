@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Dict
 
 import download
+import dump_source_maps
 import eval_psnr_ssim
 import extract_frames
 import render_views
@@ -34,9 +35,19 @@ def main() -> None:
     parser.add_argument("--keyframe-interval", type=int, default=1)
     parser.add_argument("--delta-rgb-threshold", type=float, default=3.0)
     parser.add_argument("--assumed-neighbor-baseline-m", type=float, default=0.08)
+    parser.add_argument("--sharp-backend", choices=["sharp", "baseline"], default="sharp")
+    parser.add_argument("--sharp-exec", default="/home/slwang/anaconda3/envs/diffusion_renderer/bin/sharp")
+    parser.add_argument("--sharp-device", choices=["cpu", "cuda", "mps", "default"], default="cuda")
+    parser.add_argument("--sharp-checkpoint", default=None)
+    parser.add_argument("--sharp-max-gaussians", type=int, default=200000)
+    parser.add_argument("--seed", type=int, default=42)
 
     parser.add_argument("--fps", type=int, default=30)
     parser.add_argument("--max-frames", type=int, default=None)
+    parser.add_argument("--dump-source-maps", action="store_true", default=True)
+    parser.add_argument("--no-dump-source-maps", dest="dump_source_maps", action="store_false")
+    parser.add_argument("--dump-source-tensors", action="store_true", default=True)
+    parser.add_argument("--no-dump-source-tensors", dest="dump_source_tensors", action="store_false")
 
     parser.add_argument("--device", choices=["cpu", "cuda"], default="cpu")
     parser.add_argument("--overwrite", action="store_true")
@@ -88,6 +99,12 @@ def main() -> None:
                 assumed_neighbor_baseline_m=args.assumed_neighbor_baseline_m,
                 max_frames=args.max_frames,
                 overwrite=args.overwrite,
+                backend=args.sharp_backend,
+                sharp_exec=args.sharp_exec,
+                sharp_device=args.sharp_device,
+                sharp_checkpoint=args.sharp_checkpoint,
+                sharp_max_gaussians=args.sharp_max_gaussians,
+                seed=args.seed,
             )
         rs["seconds"] = t.seconds
         manifest["stages"]["run_sharp"] = rs
@@ -117,6 +134,21 @@ def main() -> None:
             )
         ev["seconds"] = t.seconds
         manifest["stages"]["eval_psnr_ssim"] = ev
+
+        if args.dump_source_maps:
+            with StageTimer("dump_source_maps") as t:
+                ds = dump_source_maps.run(
+                    sequence=args.sequence,
+                    artifacts_root=Path(args.artifacts_root),
+                    output_root=Path(args.renders_root),
+                    fps=args.fps,
+                    max_frames=args.max_frames,
+                    overwrite=args.overwrite,
+                    num_layers=2,
+                    dump_tensors=args.dump_source_tensors,
+                )
+            ds["seconds"] = t.seconds
+            manifest["stages"]["dump_source_maps"] = ds
 
     manifest["pipeline_total_seconds"] = total_t.seconds
 

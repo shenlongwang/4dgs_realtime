@@ -101,6 +101,61 @@ def _render_point_splat(
     return out
 
 
+def _try_build_sharp_renderer():
+    try:
+        import torch
+        from sharp.utils.gsplat import GSplatRenderer
+        from sharp.utils.gaussians import load_ply
+
+        if not torch.cuda.is_available():
+            return None
+        return {"torch": torch, "GSplatRenderer": GSplatRenderer, "load_ply": load_ply}
+    except Exception:
+        return None
+
+
+def _render_sharp_ply(
+    sharp_mods: Dict,
+    ply_path: Path,
+    c2w_target: np.ndarray,
+) -> np.ndarray:
+    torch = sharp_mods["torch"]
+    GSplatRenderer = sharp_mods["GSplatRenderer"]
+    load_ply = sharp_mods["load_ply"]
+
+    gaussians, metadata = load_ply(ply_path)
+    width, height = metadata.resolution_px
+    f_px = float(metadata.focal_length_px)
+
+    intrinsics = torch.tensor(
+        [
+            [f_px, 0, (width - 1) / 2.0, 0],
+            [0, f_px, (height - 1) / 2.0, 0],
+            [0, 0, 1, 0],
+            [0, 0, 0, 1],
+        ],
+        device=torch.device("cuda"),
+        dtype=torch.float32,
+    )[None]
+    extrinsics = torch.tensor(
+        np.linalg.inv(c2w_target),
+        device=torch.device("cuda"),
+        dtype=torch.float32,
+    )[None]
+
+    renderer = GSplatRenderer(color_space=metadata.color_space)
+    with torch.no_grad():
+        out = renderer(
+            gaussians.to(torch.device("cuda")),
+            extrinsics=extrinsics,
+            intrinsics=intrinsics,
+            image_width=width,
+            image_height=height,
+        )
+    color = (out.color[0].permute(1, 2, 0).clamp(0, 1) * 255.0).to(torch.uint8).cpu().numpy()
+    return color
+
+
 def _load_packet(packet_path: Path) -> Dict[str, np.ndarray]:
     data = np.load(packet_path, allow_pickle=False)
     out = {k: data[k] for k in data.files}
@@ -139,16 +194,17 @@ def run(
 
     src_cam = cam_map[source_camera_id]
     fixed_cam = cam_map[fixed_camera_id]
+    sharp_run_meta_path = artifacts_root / sequence / "sharp_run.json"
+    sharp_meta = load_json(sharp_run_meta_path) if sharp_run_meta_path.exists() else {}
+    sharp_mods = _try_build_sharp_renderer()
+    use_sharp_renderer = bool(sharp_meta.get("backend") == "sharp" and sharp_mods is not None)
 
-    k_fixed = np.array(fixed_cam["K"], dtype=np.float64)
-    c2w_fixed = np.array(fixed_cam["c2w"], dtype=np.float64)
-    h = int(fixed_cam["height"])
-    w = int(fixed_cam["width"])
+    k_fixed_default = np.array(fixed_cam["K"], dtype=np.float64)
+    c2w_fixed_default = np.array(fixed_cam["c2w"], dtype=np.float64)
+    h_default = int(fixed_cam["height"])
+    w_default = int(fixed_cam["width"])
 
     perturbations = _default_perturbations()
-    pert_poses = {
-        p["name"]: _make_pose(c2w_fixed, tuple(p["t_m"]), tuple(p["r_deg"])) for p in perturbations
-    }
 
     packet_dir = artifacts_root / sequence / "gaussians"
     packet_paths = sorted(packet_dir.glob("frame_*.npz"))
@@ -193,9 +249,35 @@ def run(
         if current_xyz is None or current_rgb is None:
             continue
 
+        k_fixed = (
+            packet["intrinsic_3x3"].astype(np.float64)
+            if "intrinsic_3x3" in packet
+            else k_fixed_default
+        )
+        c2w_fixed = (
+            packet["c2w_4x4"].astype(np.float64)
+            if "c2w_4x4" in packet
+            else c2w_fixed_default
+        )
+        if "image_size_wh" in packet:
+            wh = packet["image_size_wh"].astype(np.int64).reshape(-1)
+            w = int(wh[0])
+            h = int(wh[1])
+        else:
+            w = w_default
+            h = h_default
+
+        pert_poses = {
+            p["name"]: _make_pose(c2w_fixed, tuple(p["t_m"]), tuple(p["r_deg"])) for p in perturbations
+        }
+        ply_path = artifacts_root / sequence / "sharp_raw" / f"frame_{frame_idx:06d}.ply"
+
         fixed_png = out_fixed / f"frame_{frame_idx:06d}.png"
         if not fixed_png.exists() or overwrite:
-            img_fixed = _render_point_splat(current_xyz, current_rgb, c2w_fixed, k_fixed, h, w)
+            if use_sharp_renderer and ply_path.exists():
+                img_fixed = _render_sharp_ply(sharp_mods, ply_path, c2w_fixed)
+            else:
+                img_fixed = _render_point_splat(current_xyz, current_rgb, c2w_fixed, k_fixed, h, w)
             cv2.imwrite(str(fixed_png), cv2.cvtColor(img_fixed, cv2.COLOR_RGB2BGR))
         fixed_count += 1
 
@@ -205,7 +287,10 @@ def run(
             if out_png.exists() and not overwrite:
                 frame_counts[name] += 1
                 continue
-            img = _render_point_splat(current_xyz, current_rgb, pert_poses[name], k_fixed, h, w)
+            if use_sharp_renderer and ply_path.exists():
+                img = _render_sharp_ply(sharp_mods, ply_path, pert_poses[name])
+            else:
+                img = _render_point_splat(current_xyz, current_rgb, pert_poses[name], k_fixed, h, w)
             cv2.imwrite(str(out_png), cv2.cvtColor(img, cv2.COLOR_RGB2BGR))
             frame_counts[name] += 1
 
@@ -243,6 +328,7 @@ def run(
         "output_fixed_dir": str(out_fixed),
         "output_novel_dir": str(out_novel),
         "videos": videos,
+        "renderer_backend": "sharp_gsplat" if use_sharp_renderer else "point_splat_fallback",
     }
     save_json(out_seq / "render_meta.json", meta)
     return meta
